@@ -58,12 +58,6 @@ set(DEPENDENCIES
 ##target_include_directories(${PROJECT_NAME} PUBLIC ${Eigen3_INCLUDE_DIRS})
 ament_target_dependencies(${EXECUTABLE_NAME} ${DEPENDENCIES})
 
-## Declare a cpp library
-add_library(${PROJECT_NAME} src/CLaserOdometry2D.cpp)
-
-## Declare a cpp executable
-ament_target_dependencies(${PROJECT_NAME} ${DEPENDENCIES})
-
 install(TARGETS ${EXECUTABLE_NAME}
   DESTINATION lib/${PROJECT_NAME})
 

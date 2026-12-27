@@ -19,6 +19,46 @@
 
 using namespace rf2o;
 
+namespace {
+// RF2O uses a fixed number of samples symmetric about the sensor's x axis.
+// LD06 delivers variable-width, inclusive [0, 2*pi] scans. Keep /scan untouched.
+bool normalizeLD06(sensor_msgs::msg::LaserScan &scan)
+{
+  constexpr size_t bins = 512;
+  constexpr double pi = 3.141592653589793;
+  if (scan.ranges.size() < 64 || !(scan.angle_increment > 0) ||
+      !std::isfinite(scan.angle_min) || !std::isfinite(scan.angle_increment) ||
+      std::abs((scan.ranges.size()-1)*scan.angle_increment - 2*pi) > 0.05)
+    return false;
+  const double step = 2*pi/bins;
+  const double start = -pi + step/2;
+  std::vector<float> ranges(bins, 0.f);
+  auto valid = [&](float r) {
+    return std::isfinite(r) && r >= scan.range_min && r <= scan.range_max && r > 0;
+  };
+  size_t count = 0;
+  for (size_t i = 0; i < bins; ++i) {
+    double angle = std::fmod(start + step*i - scan.angle_min, 2*pi);
+    if (angle < 0) angle += 2*pi;
+    const double x = std::min(angle/scan.angle_increment, double(scan.ranges.size()-1));
+    const size_t j = static_cast<size_t>(x);
+    const float a = scan.ranges[j], b = scan.ranges[std::min(j+1, scan.ranges.size()-1)];
+    const float fraction = x-j;
+    // Interpolate on smooth surfaces only. Do not bridge a depth edge or a hole.
+    const float r = valid(a) && valid(b) && std::abs(a-b) < 0.15f
+        ? a + fraction*(b-a) : (fraction < .5f ? a : b);
+    if (valid(r)) { ranges[i] = r; ++count; }
+  }
+  scan.angle_min = start;
+  scan.angle_max = -start;
+  scan.angle_increment = step;
+  scan.ranges.swap(ranges);
+  scan.intensities.clear();
+  return count >= 32;
+}
+}
+
+
 CLaserOdometry2DNode::CLaserOdometry2DNode(): Node("CLaserOdometry2DNode")
 {
   RCLCPP_INFO(get_logger(), "Initializing RF2O node...");
@@ -39,6 +79,8 @@ CLaserOdometry2DNode::CLaserOdometry2DNode(): Node("CLaserOdometry2DNode")
   this->get_parameter("init_pose_from_topic", init_pose_from_topic);
   this->declare_parameter<double>("freq", 10.0);
   this->get_parameter("freq", freq);
+
+  ld06_grid = declare_parameter<bool>("ld06_grid", false);
 
   // Init Publishers and Subscribers
   //---------------------------------
@@ -63,7 +105,7 @@ CLaserOdometry2DNode::CLaserOdometry2DNode(): Node("CLaserOdometry2DNode")
     initial_robot_pose.pose.pose.position.x = 0;
     initial_robot_pose.pose.pose.position.y = 0;
     initial_robot_pose.pose.pose.position.z = 0;
-    initial_robot_pose.pose.pose.orientation.w = 0;
+    initial_robot_pose.pose.pose.orientation.w = 1;
     initial_robot_pose.pose.pose.orientation.x = 0;
     initial_robot_pose.pose.pose.orientation.y = 0;
     initial_robot_pose.pose.pose.orientation.z = 0;
@@ -81,27 +123,24 @@ CLaserOdometry2DNode::CLaserOdometry2DNode(): Node("CLaserOdometry2DNode")
 */
 void CLaserOdometry2DNode::LaserCallBack(const sensor_msgs::msg::LaserScan::SharedPtr new_scan)
 {
-  if (GT_pose_initialized)
-  {
-    // Keep in memory the last received laser_scan
-    last_scan = *new_scan;
-    rf2o_ref.current_scan_time = last_scan.header.stamp;
-    
-    if (rf2o_ref.first_laser_scan == false)
-    {
-      // copy laser range data to rf2o internal variable
-      for (unsigned int i = 0; i < rf2o_ref.width; i++)
-        rf2o_ref.range_wf(i) = new_scan->ranges[i];
-      // inform of new scan available
-      new_scan_available = true;
-    }
-    else
-    {
-      // Initialize module on first scan (from laser params)
-      setLaserPoseFromTf();
-      rf2o_ref.init(last_scan, initial_robot_pose.pose.pose);
-      rf2o_ref.first_laser_scan = false;
-    }
+  if (!GT_pose_initialized) return;
+  if (ld06_grid && !normalizeLD06(*new_scan)) {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000, "Invalid LD06 scan");
+    return;
+  }
+  if (new_scan->ranges.size() < 64) return;
+  const rclcpp::Time stamp(new_scan->header.stamp);
+  if (!rf2o_ref.first_laser_scan &&
+      (stamp <= rf2o_ref.last_odom_time || new_scan->ranges.size() != rf2o_ref.width ||
+       new_scan->header.frame_id != last_scan.header.frame_id)) return;
+  last_scan = *new_scan;
+  rf2o_ref.current_scan_time = stamp;
+  if (rf2o_ref.first_laser_scan) {
+    if (!setLaserPoseFromTf()) return;
+    rf2o_ref.init(last_scan, initial_robot_pose.pose.pose);
+    rf2o_ref.first_laser_scan = false;
+  } else {
+    new_scan_available = true;
   }
 }
 
@@ -122,8 +161,8 @@ bool CLaserOdometry2DNode::setLaserPoseFromTf()
   }
   catch (tf2::TransformException &ex)
   {
-    RCLCPP_ERROR(get_logger(), "%s",ex.what());
-    retrieved = false;
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000, "Waiting for lidar TF: %s", ex.what());
+    return false;
   }
 
   // Keep this transform as Eigen Matrix3d
@@ -165,18 +204,12 @@ void CLaserOdometry2DNode::process()
   if( rf2o_ref.is_initialized() && scan_available() )
   {
     // Process odometry estimation
-    rf2o_ref.odometryCalculation(last_scan);
+    new_scan_available = false;
+    if (!rf2o_ref.odometryCalculation(last_scan)) return;
 
     // Publish odometry over ROS2 (tf/topic)
     publish();
 
-    // Do not run on the same data!
-    new_scan_available = false;
-  }
-  else
-  {
-    // This is a warning. We depend on laser scans, so no meaning running faster than scan freq.
-    RCLCPP_WARN(get_logger(), "Waiting for laser_scans....");
   }
 }
 
@@ -221,7 +254,7 @@ void CLaserOdometry2DNode::publish()
   //set the velocity
   odom.child_frame_id = base_frame_id;
   odom.twist.twist.linear.x = rf2o_ref.lin_speed;    //linear speed
-  odom.twist.twist.linear.y = 0.0;
+  odom.twist.twist.linear.y = rf2o_ref.lateral_speed;
   odom.twist.twist.angular.z = rf2o_ref.ang_speed;   //angular speed
   //publish the message
   odom_pub->publish(odom);

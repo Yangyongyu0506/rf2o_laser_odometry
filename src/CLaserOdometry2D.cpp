@@ -86,7 +86,8 @@ void CLaserOdometry2D::init(const sensor_msgs::msg::LaserScan& scan,
 
   // Get the initial laser pose assuming laser is fixed with respect the base_link
   laser_pose_    = robot_initial_pose * laser_pose_on_robot_;
-  laser_oldpose_ = laser_oldpose_;
+  laser_oldpose_ = laser_pose_;
+  robot_pose_ = robot_oldpose_ = robot_initial_pose;
 
 
   // Init rf2o module (internal)
@@ -163,6 +164,8 @@ void CLaserOdometry2D::init(const sensor_msgs::msg::LaserScan& scan,
   kai_abs_     = MatrixS31::Zero();
   kai_loc_old_ = MatrixS31::Zero();
 
+  range_wf = Eigen::Map<const Eigen::VectorXf>(scan.ranges.data(), width);
+  createImagePyramid();
   module_initialized = true;
   last_odom_time = scan.header.stamp;   // the time of this first scan
 }
@@ -273,10 +276,11 @@ bool CLaserOdometry2D::odometryCalculation(const sensor_msgs::msg::LaserScan& sc
 
   // Get computation time 
   auto m_runtime = get_clock()->now() - start;
-  RCLCPP_INFO(get_logger(), "execution time (ms): %f",
+  RCLCPP_DEBUG(get_logger(), "execution time (ms): %f",
                 m_runtime.seconds()*double(1000));
 
-  // Update poses with the new odom
+  for (const auto &step : transformations)
+    if (!step.allFinite()) return false;
   PoseUpdate();
 
   return true;
@@ -582,10 +586,10 @@ void CLaserOdometry2D::computeWeights()
           kdtita*(dtita(u)*dtita(u)) +
           k2d*(std::abs(dtitat) + std::abs(dtita2));
 
-      weights(u) = std::sqrt(1.f/w_der);
+      weights(u) = std::sqrt(1.f/std::max(w_der, 1e-10f));
     }
 
-  const float inv_max = 1.f / weights.maxCoeff();
+  const float inv_max = 1.f / std::max(weights.maxCoeff(), 1e-10f);
   weights = inv_max*weights;
 }
 
@@ -700,7 +704,7 @@ void CLaserOdometry2D::solveSystemNonLinear()
   //    printf("\n Aver dt = %f, aver res = %f", aver_dt, aver_res);
 
 
-  const float k = 10.f/aver_dt; //200
+  const float k = 10.f/std::max(aver_dt, 1e-8f); //200
   //float energy = 0.f;
   //for (unsigned int i=0; i<res.rows(); i++)
   //	energy += log(1.f + mrpt::math::square(k*res(i)));
@@ -966,7 +970,7 @@ void CLaserOdometry2D::PoseUpdate()
   kai_loc_old_(1) = -kai_abs_(0)*std::sin(phi) + kai_abs_(1)*std::cos(phi);
   kai_loc_old_(2) =  kai_abs_(2);
 
-  RCLCPP_INFO(get_logger(), "Laser odom [x,y,yaw]=[%f %f %f]",
+  RCLCPP_DEBUG(get_logger(), "Laser odom [x,y,yaw]=[%f %f %f]",
                 laser_pose_.translation()(0),
                 laser_pose_.translation()(1),
                 rf2o::getYaw(laser_pose_.rotation()));
@@ -974,7 +978,7 @@ void CLaserOdometry2D::PoseUpdate()
   // Compose Transformations (robot odom)
   robot_pose_ = laser_pose_ * laser_pose_on_robot_inv_;
 
-  RCLCPP_INFO(get_logger(), "Robot-base odom [x,y,yaw]=[%f %f %f]",
+  RCLCPP_DEBUG(get_logger(), "Robot-base odom [x,y,yaw]=[%f %f %f]",
                 robot_pose_.translation()(0),
                 robot_pose_.translation()(1),
                 rf2o::getYaw(robot_pose_.rotation()));
@@ -985,7 +989,10 @@ void CLaserOdometry2D::PoseUpdate()
   //-------------------------------------------------------------------------------------
   double time_inc_sec = (current_scan_time - last_odom_time).seconds();
   last_odom_time = current_scan_time;
-  lin_speed = acu_trans(0,2) / time_inc_sec;
+  // The LD06 is rotated by 90 degrees and offset from the rotation center.
+  const Pose3d base_delta = robot_oldpose_.inverse() * robot_pose_;
+  lin_speed = base_delta.translation().x() / time_inc_sec;
+  lateral_speed = base_delta.translation().y() / time_inc_sec;
   //double lin_speed = sqrt( mrpt::math::square(robot_oldpose.x()-robot_pose.x()) + mrpt::math::square(robot_oldpose.y()-robot_pose.y()) )/time_inc_sec;
 
   double ang_inc = rf2o::getYaw(robot_pose_.rotation()) -
