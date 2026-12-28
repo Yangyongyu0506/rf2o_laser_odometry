@@ -26,10 +26,20 @@ bool normalizeLD06(sensor_msgs::msg::LaserScan &scan)
 {
   constexpr size_t bins = 512;
   constexpr double pi = 3.141592653589793;
-  if (scan.ranges.size() < 64 || !(scan.angle_increment > 0) ||
-      !std::isfinite(scan.angle_min) || !std::isfinite(scan.angle_increment) ||
-      std::abs((scan.ranges.size()-1)*scan.angle_increment - 2*pi) > 0.05)
+  const double increment = std::abs(scan.angle_increment);
+  const bool clockwise = scan.angle_increment < 0.f;
+  const double origin = clockwise ? scan.angle_max : scan.angle_min;
+  if (scan.ranges.size() < 64 || !std::isfinite(scan.angle_min) ||
+      !std::isfinite(scan.angle_max) || !std::isfinite(increment) ||
+      std::abs((scan.ranges.size()-1)*increment - 2*pi) > 0.05 ||
+      std::abs(scan.angle_min+(scan.ranges.size()-1)*double(scan.angle_increment)
+               - scan.angle_max) > 0.05)
     return false;
+  // Old bags increase in angle. Time-ordered LD06 scans decrease in angle.
+  // Reverse the lookup only, keeping the first-ray header for ROS and dt.
+  auto at = [&](size_t index) {
+    return scan.ranges[clockwise ? scan.ranges.size()-1-index : index];
+  };
   const double step = 2*pi/bins;
   const double start = -pi + step/2;
   std::vector<float> ranges(bins, 0.f);
@@ -38,11 +48,11 @@ bool normalizeLD06(sensor_msgs::msg::LaserScan &scan)
   };
   size_t count = 0;
   for (size_t i = 0; i < bins; ++i) {
-    double angle = std::fmod(start + step*i - scan.angle_min, 2*pi);
+    double angle = std::fmod(start + step*i - origin, 2*pi);
     if (angle < 0) angle += 2*pi;
-    const double x = std::min(angle/scan.angle_increment, double(scan.ranges.size()-1));
+    const double x = std::min(angle/increment, double(scan.ranges.size()-1));
     const size_t j = static_cast<size_t>(x);
-    const float a = scan.ranges[j], b = scan.ranges[std::min(j+1, scan.ranges.size()-1)];
+    const float a = at(j), b = at(std::min(j+1, scan.ranges.size()-1));
     const float fraction = x-j;
     // Interpolate on smooth surfaces only. Do not bridge a depth edge or a hole.
     const float r = valid(a) && valid(b) && std::abs(a-b) < 0.15f
